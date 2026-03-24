@@ -1,0 +1,303 @@
+// ============================================================
+// LOW CAPITAL COMPOUNDER — PineScript v5 Strategy
+// Target: <$1,000 accounts | Set-and-forget | 10x potential
+// ============================================================
+// HOW TO USE:
+//   1. Open TradingView → Pine Script Editor → paste this code
+//   2. Click "Add to chart"
+//   3. Open "Strategy Settings" (gear icon) → Properties tab
+//      - Set "Initial capital" to your real account size (e.g. 500)
+//      - Set "Base currency" to USD
+//      - Set "Order size" to % of equity (handled by script)
+//   4. Tune inputs in the "Inputs" tab to your liking
+//   5. Best timeframes: 1H or 4H on crypto pairs (BTC/USDT, ETH/USDT, SOL/USDT)
+//   6. Enable alerts so your broker/exchange can auto-execute via webhook
+//
+// DISCLAIMER: Past performance ≠ future results. Trading involves
+// substantial risk of loss. This is educational code, not financial advice.
+// Always backtest thoroughly before risking real money.
+// ============================================================
+
+//@version=5
+strategy(
+     title            = "Low Capital Compounder",
+     shorttitle        = "LCC",
+     overlay           = true,
+     default_qty_type  = strategy.percent_of_equity,
+     default_qty_value = 100,        // overridden dynamically via position sizing
+     initial_capital   = 500,
+     commission_type   = strategy.commission.percent,
+     commission_value  = 0.1,        // 0.1% per trade (typical crypto spot)
+     slippage          = 2,          // 2 ticks slippage
+     calc_on_every_tick = false
+ )
+
+// ─────────────────────────────────────────────────────────────
+// INPUTS
+// ─────────────────────────────────────────────────────────────
+
+// --- Trend ---
+i_emaFast   = input.int(21,  "Fast EMA",  group="Trend Filter",  minval=5)
+i_emaMid    = input.int(50,  "Mid EMA",   group="Trend Filter",  minval=10)
+i_emaSlow   = input.int(200, "Slow EMA",  group="Trend Filter",  minval=50)
+
+// --- Entry ---
+i_rsiLen    = input.int(14,  "RSI Length",          group="Entry Signal", minval=5)
+i_rsiOB     = input.int(70,  "RSI Overbought",      group="Entry Signal", minval=60, maxval=90)
+i_rsiOS     = input.int(30,  "RSI Oversold",        group="Entry Signal", minval=10, maxval=40)
+i_volMult   = input.float(1.5,"Volume Spike Mult",  group="Entry Signal", minval=1.0, step=0.1,
+             tooltip="Entry requires volume > this multiple of its 20-bar average")
+
+// --- Risk Management ---
+i_riskPct   = input.float(2.0, "Risk % per Trade",   group="Risk Management", minval=0.5, maxval=10, step=0.5,
+             tooltip="% of equity risked on each trade. 2% is standard; raise to 3-5% for aggressive compounding")
+i_atrLen    = input.int(14,   "ATR Length",           group="Risk Management", minval=5)
+i_slMult    = input.float(1.5, "Stop Loss ATR Mult",  group="Risk Management", minval=0.5, maxval=5, step=0.25,
+             tooltip="Stop = entry ± (ATR × this value). Wider = fewer stops, smaller position size")
+i_tp1Mult   = input.float(2.0, "TP1 ATR Mult",        group="Risk Management", minval=1.0, step=0.25,
+             tooltip="First take-profit target")
+i_tp2Mult   = input.float(4.0, "TP2 ATR Mult",        group="Risk Management", minval=2.0, step=0.5,
+             tooltip="Second take-profit target (remaining position rides with trailing stop)")
+i_trailMult = input.float(2.0, "Trailing Stop ATR",   group="Risk Management", minval=0.5, step=0.25,
+             tooltip="Trailing stop applied after TP1 is hit")
+i_tp1Pct    = input.int(50,   "% to Close at TP1",    group="Risk Management", minval=10, maxval=90,
+             tooltip="Percentage of position closed at TP1. Remainder runs to TP2 / trailing stop")
+
+// --- Filters ---
+i_useTrend  = input.bool(true,  "Require Trend Alignment (EMAs)",  group="Filters")
+i_useVol    = input.bool(true,  "Require Volume Spike on Entry",   group="Filters")
+i_longOnly  = input.bool(true,  "Long Only (safer for spot)",      group="Filters",
+             tooltip="Uncheck to enable short trades (requires margin/futures account)")
+
+// --- Display ---
+i_showPanel = input.bool(true, "Show Info Panel", group="Display")
+i_showEMAs  = input.bool(true, "Show EMAs",       group="Display")
+
+// ─────────────────────────────────────────────────────────────
+// INDICATORS
+// ─────────────────────────────────────────────────────────────
+
+emaFast = ta.ema(close, i_emaFast)
+emaMid  = ta.ema(close, i_emaMid)
+emaSlow = ta.ema(close, i_emaSlow)
+
+rsi     = ta.rsi(close, i_rsiLen)
+atr     = ta.atr(i_atrLen)
+
+volAvg  = ta.sma(volume, 20)
+volSpike = volume > (volAvg * i_volMult)
+
+// Trend state
+bullTrend = emaFast > emaMid and emaMid > emaSlow and close > emaSlow
+bearTrend = emaFast < emaMid and emaMid < emaSlow and close < emaSlow
+
+// ─────────────────────────────────────────────────────────────
+// ENTRY CONDITIONS
+// ─────────────────────────────────────────────────────────────
+
+// Long: fast EMA crosses above mid EMA + RSI confirming momentum + optional filters
+longCross  = ta.crossover(emaFast, emaMid)
+shortCross = ta.crossunder(emaFast, emaMid)
+
+longEntry = longCross
+         and (not i_useTrend or bullTrend)
+         and rsi > 50 and rsi < i_rsiOB
+         and (not i_useVol or volSpike)
+
+shortEntry = shortCross
+          and not i_longOnly
+          and (not i_useTrend or bearTrend)
+          and rsi < 50 and rsi > i_rsiOS
+          and (not i_useVol or volSpike)
+
+// ─────────────────────────────────────────────────────────────
+// POSITION SIZING  (risk-based)
+// ─────────────────────────────────────────────────────────────
+// Position size = (equity × riskPct%) / (ATR × slMult)
+// Expressed as % of equity so the strategy scales with the account
+
+stopDist   = atr * i_slMult
+posSize    = math.min((strategy.equity * (i_riskPct / 100)) / stopDist / close * 100, 100)
+
+// ─────────────────────────────────────────────────────────────
+// STOP / TARGET LEVELS  (set once per trade, stored in vars)
+// ─────────────────────────────────────────────────────────────
+
+var float longSL   = na
+var float longTP1  = na
+var float longTP2  = na
+var float shortSL  = na
+var float shortTP1 = na
+var float shortTP2 = na
+var bool  tp1Hit   = false
+
+if longEntry and strategy.position_size == 0
+    longSL  := close - stopDist
+    longTP1 := close + atr * i_tp1Mult
+    longTP2 := close + atr * i_tp2Mult
+    tp1Hit  := false
+
+if shortEntry and strategy.position_size == 0
+    shortSL  := close + stopDist
+    shortTP1 := close - atr * i_tp1Mult
+    shortTP2 := close - atr * i_tp2Mult
+    tp1Hit   := false
+
+// ─────────────────────────────────────────────────────────────
+// STRATEGY EXECUTION
+// ─────────────────────────────────────────────────────────────
+
+if longEntry and strategy.position_size == 0
+    strategy.entry("Long", strategy.long, qty_percent=posSize, comment="BUY")
+
+if shortEntry and strategy.position_size == 0
+    strategy.entry("Short", strategy.short, qty_percent=posSize, comment="SELL")
+
+// --- Long exits ---
+if strategy.position_size > 0
+    // Hard stop
+    strategy.exit("Long SL", from_entry="Long", stop=longSL, comment="SL")
+
+    // TP1: close half
+    if not tp1Hit and high >= longTP1
+        strategy.close("Long", qty_percent=i_tp1Pct, comment="TP1")
+        tp1Hit := true
+
+    // TP2 with trailing stop after TP1
+    if tp1Hit
+        strategy.exit("Long TP2+Trail", from_entry="Long",
+             limit   = longTP2,
+             trail_price = longTP1,
+             trail_offset = atr * i_trailMult / syminfo.mintick,
+             comment = "TP2/Trail")
+
+// --- Short exits ---
+if strategy.position_size < 0
+    strategy.exit("Short SL", from_entry="Short", stop=shortSL, comment="SL")
+
+    if not tp1Hit and low <= shortTP1
+        strategy.close("Short", qty_percent=i_tp1Pct, comment="TP1")
+        tp1Hit := true
+
+    if tp1Hit
+        strategy.exit("Short TP2+Trail", from_entry="Short",
+             limit    = shortTP2,
+             trail_price  = shortTP1,
+             trail_offset = atr * i_trailMult / syminfo.mintick,
+             comment  = "TP2/Trail")
+
+// Close if trend flips hard against us (emergency exit)
+if strategy.position_size > 0 and bearTrend and ta.crossunder(emaMid, emaSlow)
+    strategy.close("Long", comment="Trend Exit")
+
+if strategy.position_size < 0 and bullTrend and ta.crossover(emaMid, emaSlow)
+    strategy.close("Short", comment="Trend Exit")
+
+// ─────────────────────────────────────────────────────────────
+// VISUALS
+// ─────────────────────────────────────────────────────────────
+
+// EMAs
+plot(i_showEMAs ? emaFast : na, "EMA Fast", color=color.new(color.teal,  0), linewidth=1)
+plot(i_showEMAs ? emaMid  : na, "EMA Mid",  color=color.new(color.orange, 0), linewidth=1)
+plot(i_showEMAs ? emaSlow : na, "EMA Slow", color=color.new(color.red,   0), linewidth=2)
+
+// Entry signals
+plotshape(longEntry,  title="Long Signal",  location=location.belowbar,
+         style=shape.triangleup,   color=color.new(color.lime, 0),   size=size.small)
+plotshape(shortEntry, title="Short Signal", location=location.abovebar,
+         style=shape.triangledown, color=color.new(color.red,  0),   size=size.small)
+
+// Stop / TP lines for current trade
+plot(strategy.position_size > 0 ? longSL  : na, "Long Stop",  color=color.new(color.red,   30), style=plot.style_linebr, linewidth=1)
+plot(strategy.position_size > 0 ? longTP1 : na, "Long TP1",   color=color.new(color.green, 50), style=plot.style_linebr, linewidth=1)
+plot(strategy.position_size > 0 ? longTP2 : na, "Long TP2",   color=color.new(color.green, 20), style=plot.style_linebr, linewidth=2)
+
+plot(strategy.position_size < 0 ? shortSL  : na, "Short Stop", color=color.new(color.red,   30), style=plot.style_linebr, linewidth=1)
+plot(strategy.position_size < 0 ? shortTP1 : na, "Short TP1",  color=color.new(color.green, 50), style=plot.style_linebr, linewidth=1)
+plot(strategy.position_size < 0 ? shortTP2 : na, "Short TP2",  color=color.new(color.green, 20), style=plot.style_linebr, linewidth=2)
+
+// Trend background tint
+bgcolor(bullTrend ? color.new(color.green, 95) : bearTrend ? color.new(color.red, 95) : na, title="Trend BG")
+
+// ─────────────────────────────────────────────────────────────
+// INFO PANEL
+// ─────────────────────────────────────────────────────────────
+
+if i_showPanel and barstate.islast
+    var table panel = table.new(position.top_right, 2, 10,
+         bgcolor       = color.new(color.black, 20),
+         border_color  = color.new(color.gray,  40),
+         border_width  = 1,
+         frame_color   = color.new(color.white, 40),
+         frame_width   = 1)
+
+    winRate = strategy.wintrades / math.max(strategy.closedtrades, 1) * 100
+    netPL   = strategy.netprofit
+    equity  = strategy.equity
+
+    // Helper: row color based on value sign
+    plColor  = netPL >= 0 ? color.new(color.lime, 20) : color.new(color.red, 20)
+    eqColor  = equity >= strategy.initial_capital ? color.new(color.lime, 20) : color.new(color.red, 20)
+
+    headerStyle  = [color.new(color.white, 0), color.new(color.navy, 20)]
+    labelStyle   = color.new(color.silver, 0)
+    valStyle     = color.new(color.white,  0)
+
+    // Row 0: header
+    table.cell(panel, 0, 0, "LOW CAPITAL COMPOUNDER", text_color=color.white,
+         bgcolor=color.new(color.blue, 20), text_halign=text.align_center)
+    table.cell(panel, 1, 0, syminfo.ticker + " | " + timeframe.period,
+         text_color=color.yellow, bgcolor=color.new(color.blue, 20), text_halign=text.align_center)
+
+    // Row 1: Equity
+    table.cell(panel, 0, 1, "Equity",     text_color=labelStyle)
+    table.cell(panel, 1, 1, "$" + str.tostring(equity, "#.##"), text_color=valStyle, bgcolor=eqColor)
+
+    // Row 2: Net P&L
+    table.cell(panel, 0, 2, "Net P&L",   text_color=labelStyle)
+    table.cell(panel, 1, 2, "$" + str.tostring(netPL, "#.##"), text_color=valStyle, bgcolor=plColor)
+
+    // Row 3: Return %
+    retPct = (equity - strategy.initial_capital) / strategy.initial_capital * 100
+    table.cell(panel, 0, 3, "Return",     text_color=labelStyle)
+    table.cell(panel, 1, 3, str.tostring(retPct, "#.##") + "%",
+         text_color=retPct >= 0 ? color.lime : color.red)
+
+    // Row 4: Win Rate
+    table.cell(panel, 0, 4, "Win Rate",   text_color=labelStyle)
+    table.cell(panel, 1, 4, str.tostring(winRate, "#.#") + "% (" +
+         str.tostring(strategy.wintrades) + "/" + str.tostring(strategy.closedtrades) + ")",
+         text_color=winRate >= 50 ? color.lime : color.orange)
+
+    // Row 5: Max Drawdown
+    table.cell(panel, 0, 5, "Max DD",     text_color=labelStyle)
+    table.cell(panel, 1, 5, str.tostring(strategy.max_drawdown_percent, "#.##") + "%",
+         text_color=color.orange)
+
+    // Row 6: Profit Factor
+    table.cell(panel, 0, 6, "Profit Factor", text_color=labelStyle)
+    pf = strategy.grossprofit / math.max(math.abs(strategy.grossloss), 1)
+    table.cell(panel, 1, 6, str.tostring(pf, "#.##"),
+         text_color=pf >= 1.5 ? color.lime : pf >= 1.0 ? color.yellow : color.red)
+
+    // Row 7: Position size
+    table.cell(panel, 0, 7, "Pos Size %",  text_color=labelStyle)
+    table.cell(panel, 1, 7, str.tostring(posSize, "#.##") + "%", text_color=valStyle)
+
+    // Row 8: Risk/Trade
+    table.cell(panel, 0, 8, "Risk/Trade",  text_color=labelStyle)
+    table.cell(panel, 1, 8, str.tostring(i_riskPct) + "% | $" +
+         str.tostring(equity * i_riskPct / 100, "#.##"), text_color=color.orange)
+
+    // Row 9: Trend state
+    trendTxt   = bullTrend ? "BULL" : bearTrend ? "BEAR" : "NEUTRAL"
+    trendColor = bullTrend ? color.lime : bearTrend ? color.red : color.gray
+    table.cell(panel, 0, 9, "Trend",       text_color=labelStyle)
+    table.cell(panel, 1, 9, trendTxt,      text_color=trendColor)
+
+// ─────────────────────────────────────────────────────────────
+// ALERTS  (set these up in TradingView for webhook automation)
+// ─────────────────────────────────────────────────────────────
+alertcondition(longEntry,  title="LONG Entry",  message='{"action":"buy","symbol":"{{ticker}}","price":"{{close}}","risk":"{{strategy.equity}}"}')
+alertcondition(shortEntry, title="SHORT Entry", message='{"action":"sell","symbol":"{{ticker}}","price":"{{close}}","risk":"{{strategy.equity}}"}')
